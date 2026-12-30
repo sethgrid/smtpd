@@ -1708,3 +1708,59 @@ func TestParseMailFrom(t *testing.T) {
 		}
 	}
 }
+
+// The path is everything between '<' and the first '>' outside a quoted string.
+// No address validation: anything a client puts there is passed through.
+func TestParseCmdPath(t *testing.T) {
+	for _, tc := range []struct {
+		args, keyword, path, rest string
+		ok                        bool
+	}{
+		{"FROM:<a@b.c>", "FROM", "a@b.c", "", true},
+		{"from:<a@b.c> SIZE=1", "FROM", "a@b.c", " SIZE=1", true},
+		{"FROM: <a@b.c>", "FROM", "a@b.c", "", true},
+		{"FROM:<>", "FROM", "", "", true},
+		{`FROM:<"a>b"@c.d> BODY=8BITMIME`, "FROM", `"a>b"@c.d`, " BODY=8BITMIME", true},
+		{`TO:<"a@b"@c.d>`, "TO", `"a@b"@c.d`, "", true},
+		{`TO:<"a\">b"@c.d> NOTIFY=NEVER`, "TO", `"a\">b"@c.d`, " NOTIFY=NEVER", true},
+		{"TO:<@relay.example:user@c.d>", "TO", "@relay.example:user@c.d", "", true},
+		{"TO:<dév@pünicode.com> ORCPT=rfc822;x@y", "TO", "dév@pünicode.com", " ORCPT=rfc822;x@y", true},
+		{"TO:<anything goes here>", "TO", "anything goes here", "", true},
+		{`TO:<"unterminated@c.d>`, "TO", "", "", false},
+		{"TO:<a@b.c", "TO", "", "", false},
+		{"TO:a@b.c", "TO", "", "", false},
+		{"TO:  <a@b.c>", "TO", "", "", false},
+		{"FROM:<a@b.c>", "TO", "", "", false},
+		{"XTO:<a@b.c>", "TO", "", "", false},
+		{"TO", "TO", "", "", false},
+	} {
+		path, rest, ok := parseCmdPath(tc.args, tc.keyword)
+		if ok != tc.ok || path != tc.path || rest != tc.rest {
+			t.Errorf("parseCmdPath(%q, %q) = %q, %q, %v; want %q, %q, %v",
+				tc.args, tc.keyword, path, rest, ok, tc.path, tc.rest, tc.ok)
+		}
+	}
+}
+
+func TestCmdRCPTQuotedAndParams(t *testing.T) {
+	var got []string
+	server := &Server{Handler: func(a net.Addr, f string, to []string, d []byte) error {
+		got = to
+		return nil
+	}}
+	conn := newConn(t, server)
+	cmdCode(t, conn, "EHLO host.example.com", "250")
+	cmdCode(t, conn, "MAIL FROM:<sender@example.com>", "250")
+	cmdCode(t, conn, `RCPT TO:<"a>b"@example.com> NOTIFY=NEVER`, "250")
+	cmdCode(t, conn, `RCPT TO:<"x@y"@example.com>`, "250")
+	cmdCode(t, conn, "RCPT TO:<>", "501")
+	cmdCode(t, conn, "DATA", "354")
+	cmdCode(t, conn, "Subject: q\r\n\r\nbody\r\n.", "250")
+	cmdCode(t, conn, "QUIT", "221")
+	conn.Close()
+
+	want := []string{`"a>b"@example.com`, `"x@y"@example.com`}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("recipients = %q, want %q", got, want)
+	}
+}

@@ -1,4 +1,4 @@
-v0.4.3 - accept MAIL FROM parameters other than SIZE (BODY=8BITMIME, SMTPUTF8, AUTH), in any order; validate SIZE only when sent; stop the FROM path regex swallowing later parameters
+v0.4.3 - tokenize MAIL FROM / RCPT TO paths instead of regex (quoted local parts with > or @ survive, no address validation); accept MAIL FROM parameters other than SIZE (BODY=8BITMIME, SMTPUTF8, AUTH) in any order, validate SIZE only when sent; accept RCPT parameters (NOTIFY, ORCPT)
 v0.4.2 - bug fix
 v0.4.1 - expose start time
 v0.4.0 - expose stats
