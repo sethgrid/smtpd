@@ -27,8 +27,7 @@ var (
 	// Debug `true` enables verbose logging.
 	Debug      = false
 	rcptToRE   = regexp.MustCompile(`[Tt][Oo]:\s?<(.+)>`)
-	mailFromRE = regexp.MustCompile(`[Ff][Rr][Oo][Mm]:\s?<(.*)>(\s(.*))?`) // Delivery Status Notifications are sent with "MAIL FROM:<>"
-	mailSizeRE = regexp.MustCompile(`[Ss][Ii][Zz][Ee]=(\d+)`)
+	mailFromRE = regexp.MustCompile(`[Ff][Rr][Oo][Mm]:\s?<([^>]*)>(.*)$`) // Delivery Status Notifications are sent with "MAIL FROM:<>"
 )
 
 // Handler function called upon successful receipt of an email.
@@ -408,42 +407,30 @@ loop:
 				break
 			}
 
-			// RFC 6531, ex:
-			// MAIL FROM:<jose@example.com> SMTPUTF8
-			// we trim off the suffix and always use utf-8 already
-			if strings.HasSuffix(args, "SMTPUTF8") {
-				args = strings.TrimSuffix(args, " SMTPUTF8")
+			addr, params, ok := parseMailFrom(args)
+			if !ok {
+				s.writef("501 5.5.4 Syntax error in parameters or arguments (invalid FROM parameter)")
+				break
 			}
 
-			match := mailFromRE.FindStringSubmatch(args)
-			if match == nil {
-				s.writef("501 5.5.4 Syntax error in parameters or arguments (invalid FROM parameter)")
-			} else {
-				// Validate the SIZE parameter if one was sent.
-				if len(match[2]) > 0 { // A parameter is present
-					sizeMatch := mailSizeRE.FindStringSubmatch(match[3])
-					if sizeMatch == nil {
-						s.writef("501 5.5.4 Syntax error in parameters or arguments (invalid SIZE parameter)")
-					} else {
-						// Enforce the maximum message size if one is set.
-						size, err := strconv.Atoi(sizeMatch[1])
-						if err != nil { // Bad SIZE parameter
-							s.writef("501 5.5.4 Syntax error in parameters or arguments (invalid SIZE parameter)")
-						} else if s.srv.MaxSize > 0 && size > s.srv.MaxSize { // SIZE above maximum size, if set
-							err = maxSizeExceeded(s.srv.MaxSize)
-							s.writef(err.Error())
-						} else { // SIZE ok
-							from = match[1]
-							gotFrom = true
-							s.writef("250 2.1.0 Ok")
-						}
-					}
-				} else { // No parameters after FROM
-					from = match[1]
-					gotFrom = true
-					s.writef("250 2.1.0 Ok")
+			// RFC 1870: validate SIZE only when the client sent it. Other parameters
+			// (BODY=7BIT|8BITMIME, SMTPUTF8, AUTH=...) are accepted; content is always
+			// handled as 8-bit / UTF-8.
+			if sizeArg, hasSize := params["SIZE"]; hasSize {
+				size, err := strconv.Atoi(sizeArg)
+				if err != nil || size < 0 {
+					s.writef("501 5.5.4 Syntax error in parameters or arguments (invalid SIZE parameter)")
+					break
+				}
+				if s.srv.MaxSize > 0 && size > s.srv.MaxSize {
+					s.writef(maxSizeExceeded(s.srv.MaxSize).Error())
+					break
 				}
 			}
+
+			from = addr
+			gotFrom = true
+			s.writef("250 2.1.0 Ok")
 			to = nil
 			buffer.Reset()
 		case "RCPT":
@@ -962,4 +949,24 @@ func (s *session) handleAuthCramMD5() (bool, error) {
 	authenticated, err := s.srv.AuthHandler(s.conn.RemoteAddr(), "CRAM-MD5", []byte(fields[0]), []byte(fields[1]), []byte(shared))
 
 	return authenticated, err
+}
+
+// parseMailFrom parses the argument of a MAIL command, e.g.
+// "FROM:<jose@example.com> SIZE=1000 BODY=8BITMIME SMTPUTF8" (RFC 5321 section 4.1.1.2).
+// Parameter keywords are upper-cased; a keyword without "=" maps to "".
+func parseMailFrom(args string) (addr string, params map[string]string, ok bool) {
+	match := mailFromRE.FindStringSubmatch(args)
+	if match == nil {
+		return "", nil, false
+	}
+	rest := match[2]
+	if rest != "" && rest[0] != ' ' && rest[0] != '\t' {
+		return "", nil, false // parameters must be separated from the path by whitespace
+	}
+	params = make(map[string]string)
+	for _, p := range strings.Fields(rest) {
+		key, value, _ := strings.Cut(p, "=")
+		params[strings.ToUpper(key)] = value
+	}
+	return match[1], params, true
 }
