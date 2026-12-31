@@ -25,10 +25,7 @@ import (
 
 var (
 	// Debug `true` enables verbose logging.
-	Debug      = false
-	rcptToRE   = regexp.MustCompile(`[Tt][Oo]:\s?<(.+)>`)
-	mailFromRE = regexp.MustCompile(`[Ff][Rr][Oo][Mm]:\s?<(.*)>(\s(.*))?`) // Delivery Status Notifications are sent with "MAIL FROM:<>"
-	mailSizeRE = regexp.MustCompile(`[Ss][Ii][Zz][Ee]=(\d+)`)
+	Debug = false
 )
 
 // Handler function called upon successful receipt of an email.
@@ -408,42 +405,30 @@ loop:
 				break
 			}
 
-			// RFC 6531, ex:
-			// MAIL FROM:<jose@example.com> SMTPUTF8
-			// we trim off the suffix and always use utf-8 already
-			if strings.HasSuffix(args, "SMTPUTF8") {
-				args = strings.TrimSuffix(args, " SMTPUTF8")
+			addr, params, ok := parseMailFrom(args)
+			if !ok {
+				s.writef("501 5.5.4 Syntax error in parameters or arguments (invalid FROM parameter)")
+				break
 			}
 
-			match := mailFromRE.FindStringSubmatch(args)
-			if match == nil {
-				s.writef("501 5.5.4 Syntax error in parameters or arguments (invalid FROM parameter)")
-			} else {
-				// Validate the SIZE parameter if one was sent.
-				if len(match[2]) > 0 { // A parameter is present
-					sizeMatch := mailSizeRE.FindStringSubmatch(match[3])
-					if sizeMatch == nil {
-						s.writef("501 5.5.4 Syntax error in parameters or arguments (invalid SIZE parameter)")
-					} else {
-						// Enforce the maximum message size if one is set.
-						size, err := strconv.Atoi(sizeMatch[1])
-						if err != nil { // Bad SIZE parameter
-							s.writef("501 5.5.4 Syntax error in parameters or arguments (invalid SIZE parameter)")
-						} else if s.srv.MaxSize > 0 && size > s.srv.MaxSize { // SIZE above maximum size, if set
-							err = maxSizeExceeded(s.srv.MaxSize)
-							s.writef(err.Error())
-						} else { // SIZE ok
-							from = match[1]
-							gotFrom = true
-							s.writef("250 2.1.0 Ok")
-						}
-					}
-				} else { // No parameters after FROM
-					from = match[1]
-					gotFrom = true
-					s.writef("250 2.1.0 Ok")
+			// RFC 1870: validate SIZE only when the client sent it. Other parameters
+			// (BODY=7BIT|8BITMIME, SMTPUTF8, AUTH=...) are accepted; content is always
+			// handled as 8-bit / UTF-8.
+			if sizeArg, hasSize := params["SIZE"]; hasSize {
+				size, err := strconv.Atoi(sizeArg)
+				if err != nil || size < 0 {
+					s.writef("501 5.5.4 Syntax error in parameters or arguments (invalid SIZE parameter)")
+					break
+				}
+				if s.srv.MaxSize > 0 && size > s.srv.MaxSize {
+					s.writef(maxSizeExceeded(s.srv.MaxSize).Error())
+					break
 				}
 			}
+
+			from = addr
+			gotFrom = true
+			s.writef("250 2.1.0 Ok")
 			to = nil
 			buffer.Reset()
 		case "RCPT":
@@ -460,8 +445,8 @@ loop:
 				break
 			}
 
-			match := rcptToRE.FindStringSubmatch(args)
-			if match == nil {
+			rcpt, _, ok := parseCmdPath(args, "TO")
+			if !ok || rcpt == "" {
 				s.writef("501 5.5.4 Syntax error in parameters or arguments (invalid TO parameter)")
 			} else {
 				// RFC 5321 specifies support for minimum of 100 recipients is required.
@@ -473,10 +458,10 @@ loop:
 				} else {
 					accept := true
 					if s.srv.HandlerRcpt != nil {
-						accept = s.srv.HandlerRcpt(s.conn.RemoteAddr(), from, match[1])
+						accept = s.srv.HandlerRcpt(s.conn.RemoteAddr(), from, rcpt)
 					}
 					if accept {
-						to = append(to, match[1])
+						to = append(to, rcpt)
 						s.writef("250 2.1.5 Ok")
 					} else {
 						s.writef("550 5.1.0 Requested action not taken: mailbox unavailable")
@@ -962,4 +947,52 @@ func (s *session) handleAuthCramMD5() (bool, error) {
 	authenticated, err := s.srv.AuthHandler(s.conn.RemoteAddr(), "CRAM-MD5", []byte(fields[0]), []byte(fields[1]), []byte(shared))
 
 	return authenticated, err
+}
+
+// parseMailFrom parses the argument of a MAIL command, e.g.
+// "FROM:<jose@example.com> SIZE=1000 BODY=8BITMIME SMTPUTF8" (RFC 5321 section 4.1.1.2).
+// Parameter keywords are upper-cased; a keyword without "=" maps to "".
+func parseMailFrom(args string) (addr string, params map[string]string, ok bool) {
+	addr, rest, ok := parseCmdPath(args, "FROM")
+	if !ok {
+		return "", nil, false
+	}
+	if rest != "" && rest[0] != ' ' && rest[0] != '\t' {
+		return "", nil, false // parameters must be separated from the path by whitespace
+	}
+	params = make(map[string]string)
+	for _, p := range strings.Fields(rest) {
+		key, value, _ := strings.Cut(p, "=")
+		params[strings.ToUpper(key)] = value
+	}
+	return addr, params, true
+}
+
+// parseCmdPath splits "KEYWORD:<path> rest" (keyword case-insensitive, one optional space
+// after the colon, as some clients send). The path is everything between '<' and the first
+// '>' that is not inside a quoted string or escaped, so "a>b"@example.com survives. The path
+// is not validated: mail servers accept nearly anything there, and so do we.
+func parseCmdPath(args, keyword string) (path, rest string, ok bool) {
+	n := len(keyword)
+	if len(args) <= n || !strings.EqualFold(args[:n], keyword) || args[n] != ':' {
+		return "", "", false
+	}
+	s := strings.TrimPrefix(args[n+1:], " ")
+	if !strings.HasPrefix(s, "<") {
+		return "", "", false
+	}
+	inQuote, escaped := false, false
+	for i := 1; i < len(s); i++ { // delimiters are ASCII, so bytes are safe with UTF-8
+		switch c := s[i]; {
+		case escaped:
+			escaped = false
+		case c == '\\':
+			escaped = true
+		case c == '"':
+			inQuote = !inQuote
+		case c == '>' && !inQuote:
+			return s[1:i], s[i+1:], true
+		}
+	}
+	return "", "", false
 }

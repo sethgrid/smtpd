@@ -13,6 +13,7 @@ import (
 	"io"
 	"io/ioutil"
 	"net"
+	"net/smtp"
 	"os"
 	"reflect"
 	"regexp"
@@ -1603,4 +1604,163 @@ func TestCmdShutdown(t *testing.T) {
 	}
 
 	conn.Close()
+}
+
+// MAIL FROM parameters other than SIZE (RFC 1652 BODY, RFC 6531 SMTPUTF8, RFC 4954 AUTH)
+// must be accepted, in any order, alongside a valid SIZE.
+func TestCmdMAILParams(t *testing.T) {
+	conn := newConn(t, &Server{MaxSize: 100})
+	cmdCode(t, conn, "EHLO host.example.com", "250")
+
+	for _, tc := range []struct{ cmd, code string }{
+		{"MAIL FROM:<sender@example.com> BODY=8BITMIME", "250"},
+		{"MAIL FROM:<sender@example.com> BODY=7BIT", "250"},
+		{"MAIL FROM:<sender@example.com> BODY=8BITMIME SMTPUTF8", "250"},
+		{"MAIL FROM:<sender@example.com> SMTPUTF8 BODY=8BITMIME", "250"},
+		{"MAIL FROM:<sender@example.com> SIZE=10 BODY=8BITMIME", "250"},
+		{"MAIL FROM:<sender@example.com> BODY=8BITMIME SIZE=10 SMTPUTF8", "250"},
+		{"MAIL FROM:<sender@example.com> AUTH=<>", "250"},
+		{"mail from:<sender@example.com> body=8bitmime size=10", "250"},
+		{"MAIL FROM:<josé@exämple.com> BODY=8BITMIME SMTPUTF8", "250"},
+		{"MAIL FROM:<sender@example.com> BODY=8BITMIME SIZE=foo", "501"},
+		{"MAIL FROM:<sender@example.com> BODY=8BITMIME SIZE", "501"},
+		{"MAIL FROM:<sender@example.com> BODY=8BITMIME SIZE=1000", "552"},
+	} {
+		cmdCode(t, conn, "RSET", "250")
+		cmdCode(t, conn, tc.cmd, tc.code)
+	}
+
+	cmdCode(t, conn, "QUIT", "221")
+	conn.Close()
+}
+
+// Go's net/smtp sends "MAIL FROM:<x> BODY=8BITMIME SMTPUTF8" because the server
+// advertises both extensions; a full send must succeed.
+func TestNetSMTPClientSendsMail(t *testing.T) {
+	var got struct {
+		from string
+		to   []string
+		data []byte
+	}
+	server := &Server{Handler: func(a net.Addr, from string, to []string, data []byte) error {
+		got.from, got.to, got.data = from, to, data
+		return nil
+	}}
+
+	clientConn, serverConn := net.Pipe()
+	go server.newSession(serverConn).serve()
+
+	c, err := smtp.NewClient(clientConn, "localhost")
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	if err := c.Mail("josé@example.com"); err != nil {
+		t.Fatalf("Mail: %v", err)
+	}
+	if err := c.Rcpt("dév@pünicode.com"); err != nil {
+		t.Fatalf("Rcpt: %v", err)
+	}
+	w, err := c.Data()
+	if err != nil {
+		t.Fatalf("Data: %v", err)
+	}
+	fmt.Fprint(w, "Subject: héllo\r\n\r\nbody ü\r\n")
+	if err := w.Close(); err != nil {
+		t.Fatalf("Data close: %v", err)
+	}
+	if err := c.Quit(); err != nil {
+		t.Fatalf("Quit: %v", err)
+	}
+
+	if got.from != "josé@example.com" {
+		t.Errorf("from = %q", got.from)
+	}
+	if len(got.to) != 1 || got.to[0] != "dév@pünicode.com" {
+		t.Errorf("to = %q", got.to)
+	}
+	if !bytes.Contains(got.data, []byte("body ü")) {
+		t.Errorf("data missing body: %q", got.data)
+	}
+}
+
+func TestParseMailFrom(t *testing.T) {
+	for _, tc := range []struct {
+		args   string
+		addr   string
+		params map[string]string
+		ok     bool
+	}{
+		{"FROM:<a@b.c>", "a@b.c", map[string]string{}, true},
+		{"FROM:<>", "", map[string]string{}, true},
+		{"FROM: <a@b.c>", "a@b.c", map[string]string{}, true},
+		{"FROM:<a@b.c> AUTH=<>", "a@b.c", map[string]string{"AUTH": "<>"}, true},
+		{"FROM:<a@b.c> body=8bitmime SMTPUTF8 size=12", "a@b.c",
+			map[string]string{"BODY": "8bitmime", "SMTPUTF8": "", "SIZE": "12"}, true},
+		{"FROM:<josé@exämple.com> SMTPUTF8", "josé@exämple.com", map[string]string{"SMTPUTF8": ""}, true},
+		{"FROM:<a@b.c>SIZE=1", "", nil, false},
+		{"FROM:", "", nil, false},
+		{"FROM:  <a@b.c>", "", nil, false},
+	} {
+		addr, params, ok := parseMailFrom(tc.args)
+		if ok != tc.ok || addr != tc.addr || (tc.ok && !reflect.DeepEqual(params, tc.params)) {
+			t.Errorf("parseMailFrom(%q) = %q, %v, %v; want %q, %v, %v",
+				tc.args, addr, params, ok, tc.addr, tc.params, tc.ok)
+		}
+	}
+}
+
+// The path is everything between '<' and the first '>' outside a quoted string.
+// No address validation: anything a client puts there is passed through.
+func TestParseCmdPath(t *testing.T) {
+	for _, tc := range []struct {
+		args, keyword, path, rest string
+		ok                        bool
+	}{
+		{"FROM:<a@b.c>", "FROM", "a@b.c", "", true},
+		{"from:<a@b.c> SIZE=1", "FROM", "a@b.c", " SIZE=1", true},
+		{"FROM: <a@b.c>", "FROM", "a@b.c", "", true},
+		{"FROM:<>", "FROM", "", "", true},
+		{`FROM:<"a>b"@c.d> BODY=8BITMIME`, "FROM", `"a>b"@c.d`, " BODY=8BITMIME", true},
+		{`TO:<"a@b"@c.d>`, "TO", `"a@b"@c.d`, "", true},
+		{`TO:<"a\">b"@c.d> NOTIFY=NEVER`, "TO", `"a\">b"@c.d`, " NOTIFY=NEVER", true},
+		{"TO:<@relay.example:user@c.d>", "TO", "@relay.example:user@c.d", "", true},
+		{"TO:<dév@pünicode.com> ORCPT=rfc822;x@y", "TO", "dév@pünicode.com", " ORCPT=rfc822;x@y", true},
+		{"TO:<anything goes here>", "TO", "anything goes here", "", true},
+		{`TO:<"unterminated@c.d>`, "TO", "", "", false},
+		{"TO:<a@b.c", "TO", "", "", false},
+		{"TO:a@b.c", "TO", "", "", false},
+		{"TO:  <a@b.c>", "TO", "", "", false},
+		{"FROM:<a@b.c>", "TO", "", "", false},
+		{"XTO:<a@b.c>", "TO", "", "", false},
+		{"TO", "TO", "", "", false},
+	} {
+		path, rest, ok := parseCmdPath(tc.args, tc.keyword)
+		if ok != tc.ok || path != tc.path || rest != tc.rest {
+			t.Errorf("parseCmdPath(%q, %q) = %q, %q, %v; want %q, %q, %v",
+				tc.args, tc.keyword, path, rest, ok, tc.path, tc.rest, tc.ok)
+		}
+	}
+}
+
+func TestCmdRCPTQuotedAndParams(t *testing.T) {
+	var got []string
+	server := &Server{Handler: func(a net.Addr, f string, to []string, d []byte) error {
+		got = to
+		return nil
+	}}
+	conn := newConn(t, server)
+	cmdCode(t, conn, "EHLO host.example.com", "250")
+	cmdCode(t, conn, "MAIL FROM:<sender@example.com>", "250")
+	cmdCode(t, conn, `RCPT TO:<"a>b"@example.com> NOTIFY=NEVER`, "250")
+	cmdCode(t, conn, `RCPT TO:<"x@y"@example.com>`, "250")
+	cmdCode(t, conn, "RCPT TO:<>", "501")
+	cmdCode(t, conn, "DATA", "354")
+	cmdCode(t, conn, "Subject: q\r\n\r\nbody\r\n.", "250")
+	cmdCode(t, conn, "QUIT", "221")
+	conn.Close()
+
+	want := []string{`"a>b"@example.com`, `"x@y"@example.com`}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("recipients = %q, want %q", got, want)
+	}
 }
